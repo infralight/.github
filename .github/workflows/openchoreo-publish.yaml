@@ -1,0 +1,110 @@
+name: Reusable OpenChoreo Publish
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        type: string
+        required: true
+        description: OpenChoreo project that owns the component
+      component:
+        type: string
+        required: true
+        description: OpenChoreo component name
+      image:
+        type: string
+        required: true
+        description: Full image reference, e.g. <registry>/<repo>:<tag>
+      namespace:
+        type: string
+        default: default
+        required: false
+      workloadName:
+        type: string
+        default: ''
+        required: false
+        description: Defaults to <component>-workload
+      apiUrl:
+        type: string
+        default: https://api.openchoreo.internal.firefly.ai
+        required: false
+      tokenUrl:
+        type: string
+        default: https://thunder.openchoreo.internal.firefly.ai/oauth2/token
+        required: false
+      clientId:
+        type: string
+        default: openchoreo-workload-publisher-client
+        required: false
+    secrets:
+      OPENCHOREO_PUBLISHER_SECRET:
+        required: true
+
+jobs:
+  publish:
+    name: "Publish workload to OpenChoreo"
+    runs-on: infralight-runner-prod-arc-arm64
+    timeout-minutes: 5
+    steps:
+      - name: "[OpenChoreo]: create or update workload"
+        env:
+          PROJECT: ${{ inputs.project }}
+          COMPONENT: ${{ inputs.component }}
+          IMAGE: ${{ inputs.image }}
+          NAMESPACE: ${{ inputs.namespace }}
+          WORKLOAD_NAME: ${{ inputs.workloadName || format('{0}-workload', inputs.component) }}
+          API_URL: ${{ inputs.apiUrl }}
+          TOKEN_URL: ${{ inputs.tokenUrl }}
+          CLIENT_ID: ${{ inputs.clientId }}
+          CLIENT_SECRET: ${{ secrets.OPENCHOREO_PUBLISHER_SECRET }}
+        run: |
+          set -euo pipefail
+
+          name_re='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+          for v in PROJECT COMPONENT NAMESPACE WORKLOAD_NAME; do
+            [[ "${!v}" =~ $name_re ]] || { echo "::error::$v '${!v}' is not a valid resource name"; exit 1; }
+          done
+          [[ "$IMAGE" =~ ^[A-Za-z0-9._/:@-]+$ ]] || { echo "::error::image '$IMAGE' is not a valid image reference"; exit 1; }
+
+          token_json=$(curl -sS --fail-with-body -X POST "$TOKEN_URL" \
+            --data-urlencode grant_type=client_credentials \
+            --data-urlencode "client_id=$CLIENT_ID" \
+            --data-urlencode "client_secret=$CLIENT_SECRET") \
+            || { echo "::error::token request to $TOKEN_URL failed: $token_json"; exit 1; }
+          TOKEN=$(sed -n 's/.*"access_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$token_json")
+          [ -n "$TOKEN" ] || { echo "::error::no access_token in the token response"; exit 1; }
+          echo "::add-mask::$TOKEN"
+
+          payload=$(cat <<EOF
+          {
+            "metadata": { "name": "$WORKLOAD_NAME", "namespace": "$NAMESPACE" },
+            "spec": {
+              "owner": { "projectName": "$PROJECT", "componentName": "$COMPONENT" },
+              "container": { "image": "$IMAGE" }
+            }
+          }
+          EOF
+          )
+
+          base="$API_URL/api/v1/namespaces/$NAMESPACE/workloads"
+          code=$(curl -sS -o response.json -w '%{http_code}' -X POST "$base" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "$payload")
+          action=created
+          if [ "$code" = "409" ]; then
+            code=$(curl -sS -o response.json -w '%{http_code}' -X PUT "$base/$WORKLOAD_NAME" \
+              -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d "$payload")
+            action=updated
+          fi
+          if [[ "$code" != 2* ]]; then
+            echo "::error::OpenChoreo API returned HTTP $code"
+            cat response.json
+            exit 1
+          fi
+
+          echo "Workload $NAMESPACE/$WORKLOAD_NAME $action: $COMPONENT → $IMAGE"
+          {
+            echo "### OpenChoreo workload $action"
+            echo "| Component | Workload | Image |"
+            echo "|---|---|---|"
+            echo "| \`$PROJECT/$COMPONENT\` | \`$NAMESPACE/$WORKLOAD_NAME\` | \`$IMAGE\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
