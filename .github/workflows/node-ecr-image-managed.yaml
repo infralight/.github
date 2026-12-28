@@ -35,6 +35,10 @@ on:
         type: boolean
         required: false
         default: false
+      trivy-skip-block-dev:
+        type: boolean
+        required: false
+        default: false
       custom-tests:
         type: boolean
         required: false
@@ -108,6 +112,18 @@ jobs:
     outputs:
       tag: ${{ steps.build.outputs.tag }}
     steps:
+      - name: Trivy Skip Guard
+        if: ${{ inputs.trivy-skip-block-dev }}
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          if [ "$TARGET_ENV" != "dev" ]; then
+            echo "::error::trivy-skip-block-dev is dev-only; refusing to run for environment '$TARGET_ENV'"
+            exit 1
+          fi
+          echo "::warning::Trivy block skipped for this dev deploy (trivy-skip-block-dev=true)"
+          echo "### :warning: Trivy block skipped (dev only): the image is pushed even with CRITICAL/HIGH findings" >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/checkout@ee0669bd1cc54295c223e0bb666b733df41de1c5 # v2
 
       - name: Configure Git for Private Modules
@@ -196,7 +212,7 @@ jobs:
         uses: rtCamp/action-slack-notify@cdf0a2130cbcdfd82ba5fcac8e076370bf381b36 # v2
         env:
           SLACK_COLOR: ${{ (inputs.trivy-block || steps.trivy-count.outputs.critical > 0) && 'danger' || 'warning' }}
-          SLACK_TITLE: "Build Status: ${{ inputs.trivy-block && 'BLOCKED' || 'PASS' }}"
+          SLACK_TITLE: "Build Status: ${{ inputs.trivy-block && (inputs.trivy-skip-block-dev && 'SKIPPED (dev override)' || 'BLOCKED') || 'PASS' }}"
           SLACK_MESSAGE: |
             App: ${{ inputs.app-name }}
             Image tag: ${{ steps.build.outputs.tag || steps.build-arm64.outputs.tag }}
@@ -210,7 +226,7 @@ jobs:
         continue-on-error: true
 
       - name: Block on Trivy Findings
-        if: ${{ inputs.trivy-block && steps.trivy-count.outputs.total > 0 }}
+        if: ${{ inputs.trivy-block && !inputs.trivy-skip-block-dev && steps.trivy-count.outputs.total > 0 }}
         run: |
           echo "::error::Trivy found ${{ steps.trivy-count.outputs.critical }} CRITICAL / ${{ steps.trivy-count.outputs.high }} HIGH fixable findings in ${{ inputs.app-name }}; the image was not pushed"
           exit 1
